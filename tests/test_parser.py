@@ -543,8 +543,43 @@ class TestPreprocessing(object):
         assert packings[4][1] is None
         assert packings[5][1] is None
         assert packings[6][1] == 4
-        assert packings[7][1] == 16
-        assert packings[8][1] is None
+        assert packings[7][1] is None
+        assert packings[8][1] == 4
+
+    @pytest.mark.parametrize(
+        "header, expected",
+        [
+            # pop restores the packing in use before the push
+            ("{4} A push,1 B pop C", {"A": 4, "B": 1, "C": 4}),
+            ("{2} push A {1} B pop C", {"A": 2, "B": 1, "C": 2}),
+            ("push,8 push,a,4 push,2 A pop,a B", {"A": 2, "B": 8}),
+            ("{4} push,1 pop,2 A", {"A": 2}),
+            # pop without a matching push is ignored
+            ("{4} pop A", {"A": 4}),
+            ("push,4 pop,unknown A pop B", {"A": 4, "B": None}),
+            # other directives do not shift the packing
+            ("skipped push,1 A pop B", {"A": 1, "B": None}),
+            ("other push,1 A pop B", {"A": 1, "B": None}),
+        ],
+    )
+    def test_pragma_pack(self, tmp_path, header, expected):
+        lines = []
+        for item in header.split():
+            if item in ("A", "B", "C"):
+                lines.append("struct %s { char a; int b; };" % item)
+            elif item == "skipped":
+                lines += ["#ifdef UNKNOWN", "#define X 1", "#undef Y"]
+                lines += ["#pragma pack(16)", "#endif"]
+            elif item == "other":
+                lines += ["#pragma once"] + 3 * ["#pragma warning(disable: 1)"]
+            else:
+                lines.append("#pragma pack(%s)" % item.strip("{}"))
+        path = tmp_path / "packing.h"
+        path.write_text("\n".join(lines) + "\n")
+
+        parser = CParser(str(path))
+        structs = parser.defs["structs"]
+        assert {name: structs[name].pack for name in expected} == expected
 
 
 class TestParsing(object):
