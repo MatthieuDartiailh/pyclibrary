@@ -833,8 +833,8 @@ class CParser(object):
         self.build_parser()
         self.current_file = path
 
-        # Stack for #pragma pack push/pop
-        pack_stack = [(None, None)]
+        # Stack for #pragma pack push/pop: (packing before the push, id)
+        pack_stack: list[tuple[int | None, str | None]] = []
         self.pack_list[path] = [(0, None)]
         packing = None  # Current packing value
 
@@ -862,7 +862,9 @@ class CParser(object):
         if_true = [True]
         if_hit = []
         for i, line in enumerate(lines):
-            new_line = ""
+            # Directives leave an empty line, to keep the line numbers used by
+            # pack_list valid.
+            result.append("")
             m = directive.match(line)
 
             # Regular code line
@@ -870,7 +872,7 @@ class CParser(object):
                 # Only include if we are inside the correct section of an IF
                 # block
                 if if_true[-1]:
-                    new_line = self.expand_macros(line)
+                    result[-1] = self.expand_macros(line)
 
             # Macro line
             else:
@@ -976,7 +978,9 @@ class CParser(object):
                 # Those two definition disagree :
                 # https://gcc.gnu.org/onlinedocs/gcc/Structure-Packing-Pragmas.html
                 # http://msdn.microsoft.com/fr-fr/library/2e70t5y1.aspx
-                # The current implementation follows the MSVC doc.
+                # The current implementation follows the MSVC doc. As in the
+                # compilers, push saves the current packing and pop restores
+                # it.
                 elif d == "pragma":
                     if not if_true[-1]:
                         continue
@@ -995,23 +999,19 @@ class CParser(object):
                         else:
                             id = o
 
-                    packing = val
-
                     if pushpop == "push":
                         pack_stack.append((packing, id))
-                    elif opts[0] == "pop":
-                        if id is None:
-                            pack_stack.pop()
-                        else:
-                            ind = None
-                            for j, s in enumerate(pack_stack):
-                                if s[1] == id:
-                                    ind = j
-                                    break
-                            if ind is not None:
-                                pack_stack = pack_stack[:ind]
-                        if val is None:
-                            packing = pack_stack[-1][0]
+                    elif pushpop == "pop":
+                        # Without an id, pop the last record. A pop which does
+                        # not match any record is ignored.
+                        for j in reversed(range(len(pack_stack))):
+                            if id is None or pack_stack[j][1] == id:
+                                packing = pack_stack[j][0]
+                                del pack_stack[j:]
+                                break
+
+                    if val is not None or pushpop is None:
+                        packing = val
 
                     mess = ">> Packing changed to {} at line {}"
                     logger.debug(mess.format(str(packing), i))
@@ -1021,7 +1021,6 @@ class CParser(object):
                     mess = "Ignored directive {} at line {}"
                     logger.debug(mess.format(d, i))
 
-            result.append(new_line)
         self.files[path] = "\n".join(result)
 
     def eval_preprocessor_expr(self, expr):
@@ -1546,10 +1545,14 @@ class CParser(object):
             logger.exception("Error processing function: {}".format(t))
 
     def packing_at(self, line):
-        """Return the structure packing value at the given line number."""
+        """Return the structure packing value at the given line number.
+
+        Lines are counted from 1 here, but from 0 in pack_list.
+
+        """
         packing = None
         for p in self.pack_list[self.current_file]:
-            if p[0] <= line:
+            if p[0] < line:
                 packing = p[1]
             else:
                 break
