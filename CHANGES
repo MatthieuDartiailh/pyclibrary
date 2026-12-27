@@ -3,6 +3,22 @@ PyCLibrary Changelog
 
 .. towncrier release notes start
 
+0.4.2 - 2026-12-27
+------------------
+
+Bug fixes
+~~~~~~~~~
+
+- - apply `#pragma pack` to the right structures: other directives no longer shift it, and `pop` restores the packing in use before the matching `push` (#116)
+
+
+Misc
+~~~~
+
+- - update minimum pyparsing version to 3.1.0
+  - various CI related updates no library code change (#114)
+
+
 0.4.1 - 2026-11-13
 ------------------
 
