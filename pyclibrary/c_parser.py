@@ -834,7 +834,7 @@ class CParser(object):
         self.current_file = path
 
         # Stack for #pragma pack push/pop: (packing before the push, id)
-        pack_stack = []
+        pack_stack: list[tuple[int | None, str | None]] = []
         self.pack_list[path] = [(0, None)]
         packing = None  # Current packing value
 
