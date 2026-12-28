@@ -1053,3 +1053,190 @@ class TestParsing(object):
             ("__fail", Type("int"), None),
             ("__arr", Type("char", [2]), None),
         )
+
+
+class TestSafeEval(object):
+    """Test safe AST-based expression evaluation (issue #115)."""
+
+    def setup_method(self):
+        self.parser = CParser(process_all=False)
+        self.parser.build_parser()
+
+    def test_untrusted_defines_do_not_execute_code(self, tmp_path):
+        sentinel = tmp_path / "pwned"
+        header = tmp_path / "evil.h"
+        header.write_text(
+            "\n".join(
+                [
+                    f'#define EVIL_IMPORT __import__("builtins").open({str(sentinel)!r}, "w").write("1")',
+                    '#define EVIL_EXEC exec("1")',
+                    '#define EVIL_LEN len("abc")',
+                    '#define EVIL_ATTR "".__class__',
+                    '#define EVIL_SUB "abc"[0]',
+                    "#define EVIL_POW 2 ** 10000",
+                    "#define GOOD 42",
+                ]
+            )
+            + "\n"
+        )
+
+        parser = CParser(str(header))
+        values = parser.defs["values"]
+
+        assert not sentinel.exists()
+        for name in (
+            "EVIL_IMPORT",
+            "EVIL_EXEC",
+            "EVIL_LEN",
+            "EVIL_ATTR",
+            "EVIL_SUB",
+            "EVIL_POW",
+        ):
+            assert values[name] is None
+        assert values["GOOD"] == 42
+
+    def test_other_expression_contexts_reject_calls(self, tmp_path):
+        sentinel = tmp_path / "pwned"
+        open_call = f'__import__("builtins").open({str(sentinel)!r}, "w").write("1")'
+        header = tmp_path / "contexts.h"
+        header.write_text(
+            "\n".join(
+                [
+                    'enum E_LEN { E_LEN = len("abc") };',
+                    f"enum E_OPEN {{ E_OPEN = {open_call} }};",
+                    "enum E_OK { E_OK = 3 };",
+                    'int v_len = len("abc");',
+                    'int v_ord = ord("a");',
+                    f"int v_open = {open_call};",
+                    'int arr_sz[len("ab")];',
+                    f"int arr_init[2] = {{ {open_call}, 7 }};",
+                    f'struct S {{ int a = len("abc"); int b = {open_call}; int c = 9; }};',
+                ]
+            )
+            + "\n"
+        )
+
+        parser = CParser(str(header))
+
+        assert not sentinel.exists()
+        assert parser.defs["values"]["E_LEN"] is None
+        assert parser.defs["values"]["E_OPEN"] is None
+        assert parser.defs["enums"]["E_OK"] == {"E_OK": 3}
+        assert parser.defs["variables"]["v_len"] == (None, Type("int"))
+        assert parser.defs["variables"]["v_ord"] == (None, Type("int"))
+        assert parser.defs["variables"]["v_open"] == (None, Type("int"))
+        assert parser.defs["variables"]["arr_sz"] == (None, Type("int", [None]))
+        assert parser.defs["variables"]["arr_init"] == (None, Type("int", [2]))
+        assert parser.defs["structs"]["S"] == Struct(
+            ("a", Type("int"), None),
+            ("b", Type("int"), None),
+            ("c", Type("int"), 9),
+        )
+
+    @pytest.mark.parametrize(
+        "expr",
+        [
+            'len("abc")',
+            '__import__("os")',
+            '"".__class__',
+            '"abc"[0]',
+            "2 ** 10",
+            "9 // 2",
+            "1 @ 2",
+            "(1, 2)",
+            "[1, 2]",
+            '{"a": 1}',
+            "{1, 2}",
+            "[x for x in (1, 2)]",
+            "lambda: 1",
+            "(x := 1)",
+            'f"{1}"',
+            "1j",
+            "...",
+            "1 in (1, 2)",
+            "1 is 1",
+        ],
+    )
+    def test_eval_rejects_disallowed_syntax(self, expr):
+        with pytest.raises(ValueError):
+            self.parser.eval(expr)
+
+    @pytest.mark.parametrize("name", ["open", "eval", "exec", "int", "__import__"])
+    def test_eval_disallows_builtin_lookup(self, name):
+        with pytest.raises(NameError):
+            self.parser.eval(name)
+
+    def test_eval_rejects_too_many_namespace_args(self):
+        with pytest.raises(TypeError):
+            self.parser.eval("1", {}, {}, {})
+
+    def test_eval_namespace_handling(self):
+        assert self.parser.eval("1 + 2") == 3
+        assert self.parser.eval("x + 1", {"x": 2}) == 3
+        assert self.parser.eval("x + 1", {"x": 2}, None) == 3
+        assert self.parser.eval("x + 1", None, {"x": 4}) == 5
+        assert self.parser.eval("x + y", {"x": 1, "y": 2}, {"x": 10}) == 12
+        assert self.parser.eval("x", {"x": 1}, {"x": None}) is None
+        assert self.parser.eval("__FOO + 1", None, {"__FOO": 7}) == 8
+
+        with pytest.raises(TypeError, match="globals must be a mapping"):
+            self.parser.eval("1", 123)
+        with pytest.raises(TypeError, match="locals must be a mapping"):
+            self.parser.eval("1", None, 123)
+        with pytest.raises(TypeError, match="globals must be a mapping"):
+            self.parser.eval("x", ["x"])
+
+    def test_dunder_macro_identifier_supported(self, tmp_path):
+        header = tmp_path / "dunder_macro.h"
+        header.write_text("#define __FOO 7\n#define BAR (__FOO + 1)\n")
+        parser = CParser(str(header))
+        assert parser.defs["values"]["__FOO"] == 7
+        assert parser.defs["values"]["BAR"] == 8
+
+    def test_eval_supported_operations_and_short_circuit(self):
+        # C division and modulo semantics
+        assert self.parser.eval("9 / 2") == 4
+        assert self.parser.eval("-9 / 2") == -4
+        assert self.parser.eval("9.0 / 2") == 4.5
+        assert self.parser.eval("-9 % 2") == -1
+
+        # Arithmetic, bitwise, shifts, and unary operators
+        assert self.parser.eval("2 + 3 * 4 - 1") == 13
+        assert self.parser.eval("(1 << 4) >> 1") == 8
+        assert self.parser.eval("(0b1100 | 0b1010) & (0b1111 ^ 0b0001)") == 0b1110
+        assert self.parser.eval("+5") == 5
+        assert self.parser.eval("-5") == -5
+        assert self.parser.eval("~0") == -1
+        assert self.parser.eval("not 0") is True
+
+        # Literals
+        assert self.parser.eval('"hi"') == "hi"
+        assert self.parser.eval("b'hi'") == b"hi"
+        assert self.parser.eval("1.5") == 1.5
+        assert self.parser.eval("True") is True
+        assert self.parser.eval("None") is None
+
+        # Comparisons including chaining and short-circuit
+        assert self.parser.eval("1 < 2 < 3") is True
+        assert self.parser.eval("1 == 1 != 2") is True
+        assert self.parser.eval("3 >= 3 > 1 <= 2") is True
+        assert self.parser.eval("1 > 2 < (1 / 0)") is False
+
+        # Boolean operators preserve Python short-circuit return values
+        assert self.parser.eval("0 and (1 / 0)") == 0
+        assert self.parser.eval("1 or (1 / 0)") == 1
+        assert self.parser.eval("1 and 2") == 2
+        assert self.parser.eval('0 or ""') == ""
+
+        # Ternary IfExp short-circuits
+        assert self.parser.eval("1 if True else (1 / 0)") == 1
+        assert self.parser.eval("2 if False else 3") == 3
+
+    def test_eval_preprocessor_expr_safe(self):
+        assert self.parser.eval_preprocessor_expr("1 && 2") is True
+        assert self.parser.eval_preprocessor_expr("0 || 1") is True
+        assert self.parser.eval_preprocessor_expr("!0") is True
+        assert self.parser.eval_preprocessor_expr("2 != 3") is True
+        assert self.parser.eval_preprocessor_expr("1 / 2") is False
+        assert self.parser.eval_preprocessor_expr("2 ** 10000000") is False
+        assert self.parser.eval_preprocessor_expr('"".__class__') is False
