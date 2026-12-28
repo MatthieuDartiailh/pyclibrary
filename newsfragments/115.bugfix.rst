@@ -1,1 +1,0 @@
-Replaced ``eval()``/``compile()`` in C expression and preprocessor evaluation with a restricted AST evaluator to prevent arbitrary Python code execution when parsing headers.
