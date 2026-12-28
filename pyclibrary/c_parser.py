@@ -13,11 +13,14 @@ function signatures from C header files.
 
 import ast
 import logging
+import operator
 import os
 import re
 import sys
+from collections.abc import Callable, Mapping
 from inspect import cleandoc
 from traceback import format_exc
+from typing import Any
 
 # Import parsing elements
 from pyparsing import (
@@ -1036,7 +1039,7 @@ class CParser(object):
         expr2 = macro_diffs.transformString(expr).strip()
 
         try:
-            ev = bool(eval(expr2))
+            ev = bool(_safe_eval(expr2))
         except Exception:
             mess = "Error evaluating preprocessor expression: {} [{}]\n{}"
             logger.debug(mess.format(expr, repr(expr2), format_exc()))
@@ -1677,17 +1680,19 @@ class CParser(object):
             logger.debug("    failed eval {} : {}".format(toks, format_exc()))
             return None
 
-    def eval(self, expr, *args):
-        """Just eval with a little extra robustness."""
+    def eval(
+        self,
+        expr: str,
+        globals: Mapping[str, Any] | None = None,
+        locals: Mapping[str, Any] | None = None,
+    ) -> Any:
+        """Safely evaluate a C-like expression without executing Python code."""
         expr = expr.strip()
         cast = (lparen + self.type_spec + self.abstract_declarator + rparen).suppress()
         expr = (quotedString | number | cast).transformString(expr)
         if expr == "":
             return None
-        # Use C division: an integer divided by an integer stays an integer.
-        tree = _CDivision().visit(ast.parse(expr, mode="eval"))
-        code = compile(ast.fix_missing_locations(tree), "<expr>", "eval")
-        return eval(code, *args)
+        return _safe_eval(expr, globals, locals)
 
     def add_def(self, typ, name, val):
         """Add a definition of a specific type to both the definition set for
@@ -1798,24 +1803,130 @@ def _c_mod(a, b):
     return a % b
 
 
-class _CDivision(ast.NodeTransformer):
-    """Turn division and modulo into their C semantic equivalents."""
+_UNARY_OPS: dict[type[ast.unaryop], Callable[[Any], Any]] = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+    ast.Invert: operator.invert,
+    ast.Not: operator.not_,
+}
 
-    def visit_BinOp(self, node):
-        self.generic_visit(node)
-        if isinstance(node.op, ast.Div):
-            return ast.Call(
-                func=ast.Name(id="_c_div", ctx=ast.Load()),
-                args=[node.left, node.right],
-                keywords=[],
-            )
-        if isinstance(node.op, ast.Mod):
-            return ast.Call(
-                func=ast.Name(id="_c_mod", ctx=ast.Load()),
-                args=[node.left, node.right],
-                keywords=[],
-            )
-        return node
+_BIN_OPS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: _c_div,
+    ast.Mod: _c_mod,
+    ast.LShift: operator.lshift,
+    ast.RShift: operator.rshift,
+    ast.BitOr: operator.or_,
+    ast.BitAnd: operator.and_,
+    ast.BitXor: operator.xor,
+}
+
+_CMP_OPS: dict[type[ast.cmpop], Callable[[Any, Any], bool]] = {
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+}
+
+
+def _eval_bool_op(
+    node: ast.BoolOp,
+    globals_ns: Mapping[str, Any] | None,
+    locals_ns: Mapping[str, Any] | None,
+) -> Any:
+    """Evaluate a boolean operation with Python short-circuit semantics."""
+    if isinstance(node.op, ast.And):
+        result: Any = True
+        for value in node.values:
+            result = _eval_ast_node(value, globals_ns, locals_ns)
+            if not result:
+                return result
+        return result
+    if isinstance(node.op, ast.Or):
+        result = False
+        for value in node.values:
+            result = _eval_ast_node(value, globals_ns, locals_ns)
+            if result:
+                return result
+        return result
+    raise ValueError(f"Unsupported boolean operator: {type(node.op).__name__}")
+
+
+def _eval_compare(
+    node: ast.Compare,
+    globals_ns: Mapping[str, Any] | None,
+    locals_ns: Mapping[str, Any] | None,
+) -> bool:
+    """Evaluate a (possibly chained) comparison with short-circuit semantics."""
+    left = _eval_ast_node(node.left, globals_ns, locals_ns)
+    for op, comparator in zip(node.ops, node.comparators):
+        cmp_op = _CMP_OPS.get(type(op))
+        if cmp_op is None:
+            raise ValueError(f"Unsupported comparison operator: {type(op).__name__}")
+        right = _eval_ast_node(comparator, globals_ns, locals_ns)
+        if not cmp_op(left, right):
+            return False
+        left = right
+    return True
+
+
+def _eval_ast_node(
+    node: ast.AST,
+    globals_ns: Mapping[str, Any] | None = None,
+    locals_ns: Mapping[str, Any] | None = None,
+) -> Any:
+    """Recursively evaluate a restricted AST node with C division semantics."""
+    if isinstance(node, ast.Expression):
+        return _eval_ast_node(node.body, globals_ns, locals_ns)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (int, float, str, bytes, bool, type(None))):
+            return node.value
+        raise ValueError(f"Unsupported constant type: {type(node.value).__name__}")
+    if isinstance(node, ast.Name):
+        if locals_ns is not None and node.id in locals_ns:
+            return locals_ns[node.id]
+        if globals_ns is not None and node.id in globals_ns:
+            return globals_ns[node.id]
+        raise NameError(f"name {node.id!r} is not defined")
+    if isinstance(node, ast.UnaryOp):
+        unary_op = _UNARY_OPS.get(type(node.op))
+        if unary_op is None:
+            raise ValueError(f"Unsupported unary operator: {type(node.op).__name__}")
+        return unary_op(_eval_ast_node(node.operand, globals_ns, locals_ns))
+    if isinstance(node, ast.BinOp):
+        bin_op = _BIN_OPS.get(type(node.op))
+        if bin_op is None:
+            raise ValueError(f"Unsupported binary operator: {type(node.op).__name__}")
+        left = _eval_ast_node(node.left, globals_ns, locals_ns)
+        right = _eval_ast_node(node.right, globals_ns, locals_ns)
+        return bin_op(left, right)
+    if isinstance(node, ast.BoolOp):
+        return _eval_bool_op(node, globals_ns, locals_ns)
+    if isinstance(node, ast.Compare):
+        return _eval_compare(node, globals_ns, locals_ns)
+    if isinstance(node, ast.IfExp):
+        test = _eval_ast_node(node.test, globals_ns, locals_ns)
+        branch = node.body if test else node.orelse
+        return _eval_ast_node(branch, globals_ns, locals_ns)
+    raise ValueError(f"Unsupported expression syntax: {type(node).__name__}")
+
+
+def _safe_eval(
+    expr: str,
+    globals_ns: Mapping[str, Any] | None = None,
+    locals_ns: Mapping[str, Any] | None = None,
+) -> Any:
+    """Safely evaluate a restricted expression AST with C division semantics."""
+    if globals_ns is not None and not isinstance(globals_ns, Mapping):
+        raise TypeError("globals must be a mapping")
+    if locals_ns is not None and not isinstance(locals_ns, Mapping):
+        raise TypeError("locals must be a mapping")
+    tree = ast.parse(expr, mode="eval")
+    return _eval_ast_node(tree, globals_ns, locals_ns)
 
 
 def recombine(tok):
