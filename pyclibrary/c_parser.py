@@ -1680,18 +1680,19 @@ class CParser(object):
             logger.debug("    failed eval {} : {}".format(toks, format_exc()))
             return None
 
-    def eval(self, expr, *args):
+    def eval(
+        self,
+        expr: str,
+        globals: Mapping[str, Any] | None = None,
+        locals: Mapping[str, Any] | None = None,
+    ) -> Any:
         """Safely evaluate a C-like expression without executing Python code."""
-        if len(args) > 2:
-            raise TypeError(f"eval expected at most 3 arguments, got {len(args) + 1}")
-        globals_ns = args[0] if len(args) >= 1 else None
-        locals_ns = args[1] if len(args) == 2 else None
         expr = expr.strip()
         cast = (lparen + self.type_spec + self.abstract_declarator + rparen).suppress()
         expr = (quotedString | number | cast).transformString(expr)
         if expr == "":
             return None
-        return _safe_eval(expr, globals_ns, locals_ns)
+        return _safe_eval(expr, globals, locals)
 
     def add_def(self, typ, name, val):
         """Add a definition of a specific type to both the definition set for

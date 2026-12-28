@@ -1166,10 +1166,6 @@ class TestSafeEval(object):
         with pytest.raises(NameError):
             self.parser.eval(name)
 
-    def test_eval_rejects_too_many_namespace_args(self):
-        with pytest.raises(TypeError):
-            self.parser.eval("1", {}, {}, {})
-
     def test_eval_namespace_handling(self):
         assert self.parser.eval("1 + 2") == 3
         assert self.parser.eval("x + 1", {"x": 2}) == 3
@@ -1178,6 +1174,8 @@ class TestSafeEval(object):
         assert self.parser.eval("x + y", {"x": 1, "y": 2}, {"x": 10}) == 12
         assert self.parser.eval("x", {"x": 1}, {"x": None}) is None
         assert self.parser.eval("__FOO + 1", None, {"__FOO": 7}) == 8
+        assert self.parser.eval("x + 1", globals={"x": 2}) == 3
+        assert self.parser.eval("x + 1", locals={"x": 4}) == 5
 
         with pytest.raises(TypeError, match="globals must be a mapping"):
             self.parser.eval("1", 123)
