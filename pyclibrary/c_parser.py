@@ -967,12 +967,7 @@ class CParser(object):
                 elif d == "undef":
                     if not if_true[-1]:
                         continue
-                    try:
-                        self.rem_def("macros", macroName.strip())
-                    except Exception:
-                        if sys.exc_info()[0] is not KeyError:
-                            mess = "Error removing macro definition '{}'"
-                            logger.exception(mess.format(macroName.strip()))
+                    self.undefine_macro(macroName)
 
                 # Check for changes in structure packing
                 # Support only for #pragme pack (with all its variants
@@ -1721,6 +1716,22 @@ class CParser(object):
             base_name = os.path.basename(self.current_file)
         del self.defs[typ][name]
         del self.file_defs[base_name][typ][name]
+
+    def undefine_macro(self, name):
+        """Forget a macro, object-like or function-like, as #undef does."""
+        # Only a macro owns an entry of "values" that #undef may remove: the
+        # other entries are variables and enum values.
+        types = ["macros", "fnmacros"]
+        if name in self.defs["macros"]:
+            types.append("values")
+
+        base_name = None
+        if self.current_file is not None:
+            base_name = os.path.basename(self.current_file)
+        for typ in types:
+            self.defs[typ].pop(name, None)
+            # The macro may come from another file.
+            self.file_defs.get(base_name, {}).get(typ, {}).pop(name, None)
 
     def is_fund_type(self, typ):
         """Return True if this type is a fundamental C type, struct, or

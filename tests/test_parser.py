@@ -581,6 +581,27 @@ class TestPreprocessing(object):
         structs = parser.defs["structs"]
         assert {name: structs[name].pack for name in expected} == expected
 
+    @pytest.mark.parametrize(
+        "name, header",
+        [
+            ("SQ", "#define SQ(x) ((x) * (x))\n#undef SQ\n"),
+            ("N", "#define N 5\n#undef N\n"),
+        ],
+    )
+    def test_undef(self, tmp_path, name, header):
+        path = tmp_path / "undef.h"
+        path.write_text(
+            header + f"#ifdef {name}\nint STILL_DEFINED;\n#endif\n", encoding="utf-8"
+        )
+        self.parser.load_file(str(path))
+        self.parser.remove_comments(str(path))
+        self.parser.preprocess(str(path))
+
+        for defs in (self.parser.defs, self.parser.file_defs["undef.h"]):
+            for typ in ("macros", "fnmacros", "values"):
+                assert name not in defs[typ]
+        assert "STILL_DEFINED" not in self.parser.files[str(path)]
+
 
 class TestParsing(object):
     """Test parsing."""
