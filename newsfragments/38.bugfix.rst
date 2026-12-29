@@ -1,0 +1,1 @@
+Strip __stdcall/__cdecl from Type-based function signatures without calling list.remove.

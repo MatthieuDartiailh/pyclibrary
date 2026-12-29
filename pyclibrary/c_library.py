@@ -410,8 +410,27 @@ class CFunction(object):
         # remove void args from list
         self.sig[1] = [s for s in sig[1] if s[1] != ("void",)]
         for conv in ["__stdcall", "__cdecl"]:
-            if conv in self.sig[0]:
+            if conv not in self.sig[0]:
+                continue
+            # sig[0] may be a legacy list or a Type tuple-like object.
+            if isinstance(self.sig[0], list):
                 self.sig[0].remove(conv)
+            else:
+                from .c_parser import Type
+
+                sig0 = self.sig[0]
+                kept = []
+                quals = [sig0.type_quals[0]]
+                for i, decl in enumerate(sig0.declarators):
+                    if decl == conv:
+                        continue
+                    kept.append(decl)
+                    quals.append(sig0.type_quals[i + 1])
+                self.sig[0] = Type(
+                    sig0.type_spec,
+                    *kept,
+                    type_quals=tuple(quals),
+                )
         self.name = name
         self.res_type = lib._get_type(self.sig[0])
         self.arg_types = [lib._get_type(s[1]) for s in self.sig[1]]
