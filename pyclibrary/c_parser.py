@@ -63,6 +63,21 @@ logger = logging.getLogger(__name__)
 __all__ = ["CParser", "win_defs"]
 
 
+_C_LITERAL = r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"""
+
+
+def _stringify(arg):
+    """Collapse whitespace between tokens and escape literals for a C string."""
+
+    def escape(match):
+        token = match.group()
+        if token.isspace():
+            return " "
+        return token.replace("\\", "\\\\").replace('"', '\\"')
+
+    return '"' + re.sub(_C_LITERAL + r"|\s+", escape, arg.strip()) + '"'
+
+
 class Type(tuple):
     """
     Representation of a C type. CParser uses this class to store the parsed
@@ -907,8 +922,9 @@ class CParser(object):
                     match = re.match(r"\s*([a-zA-Z_][a-zA-Z0-9_]*)(.*)$", rest)
                     macroName, rest = match.groups()
 
-                # Expand macros if needed
-                if rest is not None and (all(if_true) or d in ["if", "elif"]):
+                # Function macro bodies are expanded after argument substitution.
+                function_def = d == "define" and rest.startswith("(")
+                if not function_def and (all(if_true) or d in ["if", "elif"]):
                     rest = self.expand_macros(rest)
 
                 if d == "elif":
@@ -1074,68 +1090,64 @@ class CParser(object):
         """Turn a function macro spec into a compiled description."""
         # Find all instances of each arg in text.
         args_str = "|".join(args)
-        arg_regex = re.compile(r'("(\\"|[^"])*")|(\b({})\b)'.format(args_str))
+        arg_regex = re.compile(
+            _C_LITERAL + r"|(?P<hash>(?<!#)#\s*)?\b(?P<arg>{})\b".format(args_str)
+        )
         start = 0
         parts = []
         arg_order = []
-        # The group number to check for macro names
-        N = 3
         for m in arg_regex.finditer(text):
-            arg = m.groups()[N]
-            if arg is not None:
-                parts.append(text[start : m.start(N)] + "{}")
-                start = m.end(N)
-                arg_order.append(args.index(arg))
+            if m["arg"] is not None:
+                parts.append(text[start : m.start()] + "{}")
+                start = m.end()
+                index = args.index(m["arg"])
+                arg_order.append(("stringify", index) if m["hash"] else index)
         parts.append(text[start:])
         return ("".join(parts), arg_order)
 
-    def expand_macros(self, line):
+    def expand_macros(self, line, disabled=frozenset()):
         """Expand all the macro expressions in a string.
 
         Faulty calls to macro function are left untouched.
 
         """
-        reg = re.compile(r'("(\\"|[^"])*")|(\b(\w+)\b)')
+        reg = re.compile(_C_LITERAL + r"|\b(\w+)\b")
         parts = []
-        # The group number to check for macro names
-        N = 3
         macros = self.defs["macros"]
         fnmacros = self.defs["fnmacros"]
         while True:
             m = reg.search(line)
             if not m:
                 break
-            name = m.groups()[N]
+            name = m[1]
+            parts.append(line[: m.start()])
+            line = line[m.end() :]
             if name in macros:
-                parts.append(line[: m.start(N)])
-                line = line[m.end(N) :]
                 parts.append(macros[name])
-
-            elif name in fnmacros:
-                # If function macro expansion fails, just ignore it.
+            elif (
+                name in fnmacros
+                and name not in disabled
+                and line.lstrip().startswith("(")
+            ):
                 try:
-                    exp, end = self.expand_fn_macro(name, line[m.end(N) :])
+                    exp, end = self.expand_fn_macro(name, line, disabled)
                 except Exception:
                     exp = name
-                    end = line[m.end(N) :]
+                    end = line
                     mess = "Function macro expansion failed: {}, {}\n {}"
-                    logger.error(mess.format(name, line[m.end(N) :], format_exc()))
+                    logger.error(mess.format(name, line, format_exc()))
 
-                parts.append(line[: m.start(N)])
                 line = end
                 parts.append(exp)
-
             else:
-                start = m.end(N)
-                parts.append(line[:start])
-                line = line[start:]
+                parts.append(m.group())
 
         parts.append(line)
         return "".join(parts)
 
-    def expand_fn_macro(self, name, text):
+    def expand_fn_macro(self, name, text, disabled=frozenset()):
         """Replace a function macro."""
-        # defn looks like ('%s + %s / %s', (0, 0, 1))
+        # The template uses argument indices or ("stringify", index) for #.
         defn = self.defs["fnmacros"][name]
 
         try:
@@ -1143,7 +1155,8 @@ class CParser(object):
             _, text = text.split("(", 1)
             args = [""]
             depth = 0
-            for i, c in enumerate(text):
+            for token in re.finditer(_C_LITERAL + r"|.", text):
+                c = token.group()
                 if c == "," and depth == 0:
                     args.append("")
                     continue
@@ -1156,16 +1169,24 @@ class CParser(object):
                 args[-1] += c
             else:
                 raise ValueError("No closing parenthesis")
-            end = text[i + 1 :]
+            end = text[token.end() :]
             args = [a.strip() for a in args]
         except Exception:
             mess = "Function macro {} argument analysis failed :\n{}"
             raise DefinitionError(0, mess.format(name, format_exc()))
 
-        args = [self.expand_macros(arg) for arg in args]
-        new_str = defn[0].format(*[args[i] for i in defn[1]])
+        values = []
+        expanded = {}
+        for item in defn[1]:
+            if isinstance(item, tuple):
+                values.append(_stringify(args[item[1]]))
+            else:
+                if item not in expanded:
+                    expanded[item] = self.expand_macros(args[item], disabled)
+                values.append(expanded[item])
 
-        return (new_str, end)
+        result = defn[0].format(*values)
+        return (self.expand_macros(result, disabled | {name}), end)
 
     # --- Compilation functions
 
