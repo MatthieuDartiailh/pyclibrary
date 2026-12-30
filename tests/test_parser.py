@@ -582,6 +582,20 @@ class TestPreprocessing(object):
         assert {name: structs[name].pack for name in expected} == expected
 
     @pytest.mark.parametrize(
+        "directive", ["#define @TARGET@ 1", "#undef", "#define 42"]
+    )
+    def test_invalid_macro_name(self, tmp_path, directive):
+        path = tmp_path / "template.h"
+        path.write_text(
+            f"#define BEFORE 1\n{directive}\n#define AFTER (BEFORE + 1)\n",
+            encoding="utf-8",
+        )
+
+        parser = CParser(str(path))
+        assert parser.defs["values"]["BEFORE"] == 1
+        assert parser.defs["values"]["AFTER"] == 2
+
+    @pytest.mark.parametrize(
         "name, header",
         [
             ("SQ", "#define SQ(x) ((x) * (x))\n#undef SQ\n"),
