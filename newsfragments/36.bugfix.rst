@@ -1,0 +1,2 @@
+Skip ``#define`` and ``#undef`` directives without a valid macro name instead of
+aborting header preprocessing with an ``AttributeError``.

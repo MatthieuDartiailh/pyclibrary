@@ -905,6 +905,10 @@ class CParser(object):
 
                 elif d in ["define", "undef"]:
                     match = re.match(r"\s*([a-zA-Z_][a-zA-Z0-9_]*)(.*)$", rest)
+                    if match is None:
+                        if if_true[-1]:
+                            logger.warning("Skipping invalid directive: %s", line)
+                        continue
                     macroName, rest = match.groups()
 
                 # Expand macros if needed
