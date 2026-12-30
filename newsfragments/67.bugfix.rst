@@ -1,0 +1,2 @@
+Fix incorrect evaluation of stringified function macro arguments, including
+version strings assembled from multiple macro calls.

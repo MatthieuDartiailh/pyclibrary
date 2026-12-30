@@ -524,6 +524,44 @@ class TestPreprocessing(object):
         assert "ADD" in fnmacros
         assert "int w = (((1)) + (2*2));" in stream
 
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_stringified_macro_arguments(self, tmp_path, reverse):
+        path = tmp_path / "version.h"
+        macros = ["#define STR(x) # x", "#define VERSION(x) STR(x)"]
+        if reverse:
+            macros.reverse()
+        path.write_text(
+            "\n".join(macros)
+            + "\n#define MAJOR 1\n#define MINOR 20\n"
+            + '#define RAW STR(MAJOR) "." STR(MINOR)\n'
+            + '#define EXPANDED VERSION(MAJOR) "." VERSION(MINOR)\n',
+            encoding="utf-8",
+        )
+
+        parser = CParser(str(path))
+        assert parser.defs["values"]["RAW"] == "MAJOR.MINOR"
+        assert parser.defs["values"]["EXPANDED"] == "1.20"
+
+    def test_stringified_argument_text(self, tmp_path):
+        path = tmp_path / "stringify.h"
+        path.write_text(
+            '#define SHOW(x) "#x" #x\n#define TEXT SHOW(  call(1,  2)   + "a,  b"  )\n',
+            encoding="utf-8",
+        )
+
+        parser = CParser(str(path))
+        assert parser.defs["values"]["TEXT"] == '#xcall(1, 2) + "a,  b"'
+
+    def test_macro_rescan(self, tmp_path):
+        path = tmp_path / "rescan.h"
+        path.write_text(
+            "#define N 5\n#define LOG(x) LOG(#x, x)\nLOG(N);\n",
+            encoding="utf-8",
+        )
+
+        parser = CParser(str(path))
+        assert 'LOG("N", 5);' in parser.files[str(path)]
+
     def test_pragmas(self):
         path = os.path.join(self.h_dir, "pragmas.h")
         self.parser.load_file(path)
